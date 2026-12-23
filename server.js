@@ -47,12 +47,17 @@ const seed = [
    const rows=db.exec('SELECT id FROM users WHERE role = ?',[role]); const next=(rows.length?rows[0].values.length:0)+1;
    const id=prefix+String(1000+next).padStart(4,'0'); const salt=crypto.randomBytes(16).toString('hex');
    try { db.run('INSERT INTO users (id,name,email,role,salt,password_hash,created_at) VALUES (?,?,?,?,?,?,?)',[id,cleanName,cleanEmail,role,salt,hash(pass,salt),new Date().toISOString()]); save();
-     const token=crypto.randomBytes(32).toString('hex'); sessions.set(token,{role,id}); res.status(201).json({token,user:{id,name:cleanName,email:cleanEmail,role}});
+     const token=crypto.randomBytes(32).toString('hex'); sessions.set(token,{role,id,name:cleanName}); res.status(201).json({token,user:{id,name:cleanName,email:cleanEmail,role}});
    } catch(e) { res.status(500).json({error:'Could not create account'}); }
  });
- app.post('/api/login',(req,res)=>{const {email,password,role}=req.body||{};const rows=db.exec('SELECT id,name,email,role,salt,password_hash FROM users WHERE email = ? AND role = ?',[String(email||'').trim().toLowerCase(),role]);const u=rows.length&&rows[0].values.length?rows[0].values[0]:null;if(!u)return res.status(401).json({error:'Invalid email, password or role'});const [id,name,userEmail,userRole,salt,passwordHash]=u;const supplied=Buffer.from(hash(String(password||''),salt),'hex');const stored=Buffer.from(passwordHash,'hex');if(supplied.length!==stored.length||!crypto.timingSafeEqual(supplied,stored))return res.status(401).json({error:'Invalid email, password or role'});const token=crypto.randomBytes(32).toString('hex');sessions.set(token,{role:userRole,id});res.json({token,user:{role:userRole,id,name,email:userEmail}})});
+ app.post('/api/login',(req,res)=>{const {email,password,role}=req.body||{};const rows=db.exec('SELECT id,name,email,role,salt,password_hash FROM users WHERE email = ? AND role = ?',[String(email||'').trim().toLowerCase(),role]);const u=rows.length&&rows[0].values.length?rows[0].values[0]:null;if(!u)return res.status(401).json({error:'Invalid email, password or role'});const [id,name,userEmail,userRole,salt,passwordHash]=u;const supplied=Buffer.from(hash(String(password||''),salt),'hex');const stored=Buffer.from(passwordHash,'hex');if(supplied.length!==stored.length||!crypto.timingSafeEqual(supplied,stored))return res.status(401).json({error:'Invalid email, password or role'});const token=crypto.randomBytes(32).toString('hex');sessions.set(token,{role:userRole,id,name});res.json({token,user:{role:userRole,id,name,email:userEmail}})});
  app.get('/api/notifications',(_req,res)=>res.json([]));
- app.get('/api/incidents', (_req,res) => res.json(all()));
+ app.get('/api/incidents', requireAuth, (req,res) => {
+   const rows=all();
+   if(req.sessionUser.role==='admin') return res.json(rows);
+   if(req.sessionUser.role==='staff') return res.json(rows.filter(x=>x.assignedStaff===req.sessionUser.name));
+   return res.json(rows.filter(x=>x.studentId===req.sessionUser.id));
+ });
  app.post('/api/incidents', requireAuth, (req,res) => {
    if(req.sessionUser.role!=='student')return res.status(403).json({error:'Only student accounts can submit a complaint'});
    const item = req.body;
@@ -61,11 +66,18 @@ const seed = [
    catch { res.status(409).json({error:'Incident id already exists'}); }
  });
  app.patch('/api/incidents/:id', requireAuth, (req,res) => {
-   const allowed = req.sessionUser.role==='student' ? Object.keys(req.body||{}).every(k=>['status','verification'].includes(k)) : ['admin','staff'].includes(req.sessionUser.role);
-   if(!allowed)return res.status(403).json({error:'Your role cannot perform this update'});
    const found = db.exec('SELECT data FROM incidents WHERE id = ?', [req.params.id]);
    if (!found.length || !found[0].values.length) return res.status(404).json({error:'Incident not found'});
-   const item = {...JSON.parse(found[0].values[0][0]), ...req.body};
+   const current=JSON.parse(found[0].values[0][0]), patch=req.body||{}, keys=Object.keys(patch);
+   if(req.sessionUser.role==='student') {
+     if(current.studentId!==req.sessionUser.id || !keys.every(k=>k==='verification')) return res.status(403).json({error:'Students can only verify their own complaint'});
+   } else if(req.sessionUser.role==='staff') {
+     if(current.assignedStaff!==req.sessionUser.name || !keys.length || !keys.every(k=>['status','repairEvidence'].includes(k))) return res.status(403).json({error:'This update is not permitted'});
+   } else if(req.sessionUser.role==='admin') {
+     if(!keys.length || !keys.every(k=>['status','assignedStaff','repairEvidence','assignedDepartment'].includes(k))) return res.status(400).json({error:'Unsupported admin update field'});
+   } else return res.status(403).json({error:'Your role cannot perform this update'});
+   if(patch.status && !['Assigned','In Progress','Resolved','Closed'].includes(patch.status)) return res.status(400).json({error:'Invalid complaint status'});
+   const item = {...current, ...patch};
    db.run('UPDATE incidents SET data = ? WHERE id = ?', [JSON.stringify(item), req.params.id]); save(); res.json(item);
  });
  const port = process.env.API_PORT || 4000;

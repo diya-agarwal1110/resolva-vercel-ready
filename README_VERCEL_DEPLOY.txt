@@ -37,6 +37,16 @@ Student: student@resolva.demo / Student@123
 Admin: admin@resolva.demo / Admin@123
 Staff: staff@resolva.demo / Staff@123
 
+ACCESS CONTROL INCLUDED IN THIS REVISION
+- Complaint list API requires a valid login token.
+- Students receive only complaints associated with their student ID.
+- Maintenance staff receive only complaints assigned to their account name.
+- Admins can view all complaints.
+- Students cannot change complaint status or edit another student's complaint.
+- Staff can update status and repair evidence only for complaints assigned to them.
+- Admins can update status, assignment and repair evidence.
+- The frontend now waits for the API save to succeed before showing a new complaint or update as saved.
+
 IMPORTANT SECURITY BEFORE PUBLIC USE
 - Demo accounts are included to preserve the supplied academic demo experience.
   Change/remove these accounts and their passwords before sharing publicly.

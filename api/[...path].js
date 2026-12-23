@@ -130,7 +130,7 @@ async function createSession(p, user) {
 async function auth(req, p) {
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i,'');
   if (!token) return null;
-  const result = await p.query(`SELECT user_id,role FROM sessions WHERE token=$1 AND expires_at>NOW()`,[token]);
+  const result = await p.query(`SELECT s.user_id,s.role,u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=$1 AND s.expires_at>NOW()`,[token]);
   return result.rows[0] || null;
 }
 
@@ -186,7 +186,16 @@ const route = url.pathname
     }
     if (req.method === 'GET' && route === '/notifications') return send(res,200,[]);
     if (req.method === 'GET' && route === '/incidents') {
-      const result=await p.query('SELECT data FROM incidents ORDER BY created_at DESC');
+      const user=await auth(req,p);
+      if(!user) return send(res,401,{error:'Please sign in to view complaints'});
+      let result;
+      if(user.role==='admin') {
+        result=await p.query('SELECT data FROM incidents ORDER BY created_at DESC');
+      } else if(user.role==='staff') {
+        result=await p.query("SELECT data FROM incidents WHERE data->>'assignedStaff'=$1 ORDER BY created_at DESC",[user.name]);
+      } else {
+        result=await p.query("SELECT data FROM incidents WHERE data->>'studentId'=$1 ORDER BY created_at DESC",[user.user_id]);
+      }
       return send(res,200,result.rows.map(r=>r.data));
     }
     if (req.method === 'POST' && route === '/incidents') {
@@ -207,14 +216,24 @@ const route = url.pathname
     if(req.method==='PATCH' && patchMatch) {
       const user=await auth(req,p);
       if(!user) return send(res,401,{error:'Please sign in to perform this action'});
-      const allowed=user.role==='student'
-        ? Object.keys(req.body||{}).every(k=>['status','verification'].includes(k))
-        : ['admin','staff'].includes(user.role);
-      if(!allowed) return send(res,403,{error:'Your role cannot perform this update'});
       const id=decodeURIComponent(patchMatch[1]);
       const found=await p.query('SELECT data FROM incidents WHERE id=$1',[id]);
       if(!found.rowCount) return send(res,404,{error:'Incident not found'});
-      const item={...found.rows[0].data,...(req.body||{})};
+      const current=found.rows[0].data;
+      const patch=req.body||{};
+      const keys=Object.keys(patch);
+      if(user.role==='student') {
+        if(current.studentId!==user.user_id) return send(res,403,{error:'You can update only your own complaint'});
+        if(!keys.every(k=>['verification'].includes(k))) return send(res,403,{error:'Students can only submit complaint verification'});
+      } else if(user.role==='staff') {
+        if(current.assignedStaff!==user.name) return send(res,403,{error:'This complaint is not assigned to you'});
+        if(!keys.length || !keys.every(k=>['status','repairEvidence'].includes(k))) return send(res,403,{error:'Maintenance staff can update work status and repair evidence only'});
+      } else if(user.role==='admin') {
+        if(!keys.length || !keys.every(k=>['status','assignedStaff','repairEvidence','assignedDepartment'].includes(k))) return send(res,400,{error:'Unsupported admin update field'});
+      } else return send(res,403,{error:'Your role cannot perform this update'});
+      if(patch.status && !['Assigned','In Progress','Resolved','Closed'].includes(patch.status))
+        return send(res,400,{error:'Invalid complaint status'});
+      const item={...current,...patch};
       await p.query('UPDATE incidents SET data=$1::jsonb WHERE id=$2',[JSON.stringify(item),id]);
       return send(res,200,item);
     }

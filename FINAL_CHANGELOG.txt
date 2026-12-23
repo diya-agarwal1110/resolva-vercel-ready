@@ -1,0 +1,27 @@
+RESOLVA FINAL REVISION — 22 DECEMBER 2026
+
+Preserved:
+- Existing React/Vite interface and CSS
+- Student, Admin and Maintenance Staff modules
+- Existing SQLite file for local demo data
+- PostgreSQL serverless API for Vercel
+- Existing deployment configuration and package scripts
+
+Changes:
+1. Protected GET /api/incidents with authentication.
+2. Scoped student incident reads to the signed-in student's ID.
+3. Scoped maintenance staff incident reads to their assigned work.
+4. Kept admin access to all incidents.
+5. Added role and ownership checks to incident updates.
+6. Restricted staff updates to status and repair evidence.
+7. Restricted admin updates to supported assignment/status/evidence fields.
+8. Removed optimistic UI success: the frontend updates local state only after the API confirms the database write.
+9. Frontend fetches incidents after login with the bearer token.
+10. Local Express API access rules were aligned with the Vercel API.
+
+Important:
+- PostgreSQL is not bundled in this ZIP. Configure POSTGRES_URL (or DATABASE_URL) in Vercel.
+- RESOLVA_ADMIN_INVITE must be configured in Vercel before admin registration.
+- Demo accounts remain for classroom demonstration; change their passwords before real/public use.
+- A production build could not be completed in this environment because the ZIP's bundled node_modules contains a platform-specific Vite/Rolldown binary missing for Linux. On Windows, delete node_modules if needed and run `npm.cmd install` then `npm.cmd run build`.
+- Do not upload node_modules or .git; Vercel installs dependencies from package-lock.json.
