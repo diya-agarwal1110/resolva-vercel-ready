@@ -72,6 +72,17 @@ async function init() {
             expires_at TIMESTAMPTZ NOT NULL
           )
         `);
+        await client.query(`
+          CREATE TABLE IF NOT EXISTS notifications (
+            id BIGSERIAL PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            incident_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            read_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )
+        `);
 
         for (const u of demoUsers) {
           const salt = crypto.randomBytes(16).toString('hex');
@@ -100,6 +111,17 @@ async function init() {
             [item.id, JSON.stringify(item)]
           );
         }
+        // Keep older demo incidents actionable when the project has only the demo staff account.
+        await client.query(`
+          UPDATE incidents i
+          SET data=jsonb_set(i.data,'{assignedStaff}',to_jsonb((
+            SELECT u.name FROM users u WHERE u.role='staff' ORDER BY u.created_at LIMIT 1
+          )))
+          WHERE NOT EXISTS (
+            SELECT 1 FROM users u WHERE u.role='staff' AND u.name=i.data->>'assignedStaff'
+          )
+          AND EXISTS (SELECT 1 FROM users u WHERE u.role='staff')
+        `);
 
         await client.query('COMMIT');
 
@@ -130,7 +152,7 @@ async function createSession(p, user) {
 async function auth(req, p) {
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i,'');
   if (!token) return null;
-  const result = await p.query(`SELECT s.user_id,s.role,u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=$1 AND s.expires_at>NOW()`,[token]);
+  const result = await p.query(`SELECT user_id,role FROM sessions WHERE token=$1 AND expires_at>NOW()`,[token]);
   return result.rows[0] || null;
 }
 
@@ -184,26 +206,37 @@ const route = url.pathname
       const user={id:u.id,name:u.name,email:u.email,role:u.role};
       return send(res,200,{token:await createSession(p,user),user});
     }
-    if (req.method === 'GET' && route === '/notifications') return send(res,200,[]);
+    if (req.method === 'GET' && route === '/notifications') {
+      const user=await auth(req,p);
+      if(!user) return send(res,401,{error:'Please sign in'});
+      const result=await p.query('SELECT id,incident_id,title,message,read_at,created_at FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 30',[user.user_id]);
+      return send(res,200,result.rows);
+    }
     if (req.method === 'GET' && route === '/incidents') {
       const user=await auth(req,p);
-      if(!user) return send(res,401,{error:'Please sign in to view complaints'});
+      if(!user) return send(res,401,{error:'Please sign in'});
       let result;
-      if(user.role==='admin') {
-        result=await p.query('SELECT data FROM incidents ORDER BY created_at DESC');
-      } else if(user.role==='staff') {
-        result=await p.query("SELECT data FROM incidents WHERE data->>'assignedStaff'=$1 ORDER BY created_at DESC",[user.name]);
-      } else {
-        result=await p.query("SELECT data FROM incidents WHERE data->>'studentId'=$1 ORDER BY created_at DESC",[user.user_id]);
-      }
+      if(user.role==='student') result=await p.query("SELECT data FROM incidents WHERE data->>'studentId'=$1 ORDER BY created_at DESC",[user.user_id]);
+      else if(user.role==='staff') { const who=await p.query('SELECT name FROM users WHERE id=$1',[user.user_id]); result=await p.query("SELECT data FROM incidents WHERE data->>'assignedStaff'=$1 ORDER BY created_at DESC",[who.rows[0]?.name||'']); }
+      else result=await p.query('SELECT data FROM incidents ORDER BY created_at DESC');
       return send(res,200,result.rows.map(r=>r.data));
     }
     if (req.method === 'POST' && route === '/incidents') {
       const user=await auth(req,p);
       if(!user) return send(res,401,{error:'Please sign in to perform this action'});
       if(user.role!=='student') return send(res,403,{error:'Only student accounts can submit a complaint'});
-      const item=req.body;
-      if(!item || !item.id || !item.title) return send(res,400,{error:'Incident id and title are required'});
+      const item={...(req.body||{})};
+      if(!item.id || !item.title) return send(res,400,{error:'Incident id and title are required'});
+      const staffChoice=await p.query(`
+        SELECT u.name FROM users u
+        WHERE u.role='staff'
+        ORDER BY (SELECT COUNT(*) FROM incidents i WHERE i.data->>'assignedStaff'=u.name AND i.data->>'status' NOT IN ('Closed','Resolved')) ASC,
+                 u.created_at ASC
+        LIMIT 1
+      `);
+      if(!staffChoice.rowCount) return send(res,409,{error:'No maintenance staff account is registered yet. Create a staff account first.'});
+      item.assignedStaff=staffChoice.rows[0].name;
+      item.status='Assigned';
       try {
         await p.query('INSERT INTO incidents(id,data) VALUES($1,$2::jsonb)',[item.id,JSON.stringify(item)]);
         return send(res,201,item);
@@ -219,22 +252,33 @@ const route = url.pathname
       const id=decodeURIComponent(patchMatch[1]);
       const found=await p.query('SELECT data FROM incidents WHERE id=$1',[id]);
       if(!found.rowCount) return send(res,404,{error:'Incident not found'});
-      const current=found.rows[0].data;
+      const previous=found.rows[0].data;
       const patch=req.body||{};
-      const keys=Object.keys(patch);
       if(user.role==='student') {
-        if(current.studentId!==user.user_id) return send(res,403,{error:'You can update only your own complaint'});
-        if(!keys.every(k=>['verification'].includes(k))) return send(res,403,{error:'Students can only submit complaint verification'});
+        if(previous.studentId!==user.user_id) return send(res,403,{error:'You can verify only your own complaint'});
+        if(previous.status!=='Resolved' || !['Closed','Reopened'].includes(patch.status) || !['Fixed','Still Occurring'].includes(patch.verification))
+          return send(res,403,{error:'Student verification is available after staff marks the complaint resolved'});
+        if(Object.keys(patch).some(k=>!['status','verification'].includes(k))) return send(res,403,{error:'Students can only verify the resolution'});
       } else if(user.role==='staff') {
-        if(current.assignedStaff!==user.name) return send(res,403,{error:'This complaint is not assigned to you'});
-        if(!keys.length || !keys.every(k=>['status','repairEvidence'].includes(k))) return send(res,403,{error:'Maintenance staff can update work status and repair evidence only'});
+        const staff=await p.query('SELECT name FROM users WHERE id=$1',[user.user_id]);
+        if(previous.assignedStaff!==staff.rows[0]?.name) return send(res,403,{error:'This complaint is not assigned to you'});
+        if(Object.keys(patch).some(k=>!['status','repairEvidence'].includes(k)) || !['In Progress','Resolved'].includes(patch.status||previous.status))
+          return send(res,403,{error:'Invalid maintenance update'});
+        if(patch.status==='In Progress' && !['Assigned','Reopened'].includes(previous.status)) return send(res,409,{error:'This complaint cannot be started from its current status'});
+        if(patch.status==='Resolved' && previous.status!=='In Progress') return send(res,409,{error:'Start the work before marking it resolved'});
       } else if(user.role==='admin') {
-        if(!keys.length || !keys.every(k=>['status','assignedStaff','repairEvidence','assignedDepartment'].includes(k))) return send(res,400,{error:'Unsupported admin update field'});
-      } else return send(res,403,{error:'Your role cannot perform this update'});
-      if(patch.status && !['Assigned','In Progress','Resolved','Closed'].includes(patch.status))
-        return send(res,400,{error:'Invalid complaint status'});
-      const item={...current,...patch};
+        if(Object.keys(patch).some(k=>!['status','assignedStaff','assignedDepartment','repairEvidence'].includes(k))) return send(res,403,{error:'Invalid admin update'});
+      } else return send(res,403,{error:'Not authorized'});
+      const item={...previous,...patch,updatedAt:new Date().toISOString()};
       await p.query('UPDATE incidents SET data=$1::jsonb WHERE id=$2',[JSON.stringify(item),id]);
+      if(user.role==='staff' && patch.status==='Resolved') {
+        await p.query(`INSERT INTO notifications(user_id,incident_id,title,message)
+          VALUES($1,$2,$3,$4)`,[previous.studentId,id,'Complaint marked as resolved',`Your complaint ${id} has been marked as resolved by ${previous.assignedStaff}. Please sign in and confirm whether the issue has been fixed.`]);
+      }
+      if(user.role==='student' && patch.status==='Reopened') {
+        const staffUser=await p.query('SELECT id FROM users WHERE name=$1 AND role=$2 LIMIT 1',[previous.assignedStaff,'staff']);
+        if(staffUser.rowCount) await p.query(`INSERT INTO notifications(user_id,incident_id,title,message) VALUES($1,$2,$3,$4)`,[staffUser.rows[0].id,id,'Complaint reopened by student',`The student reported that complaint ${id} is still not fixed. Please inspect it again.`]);
+      }
       return send(res,200,item);
     }
     return send(res,404,{error:'API route not found'});
