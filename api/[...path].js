@@ -161,13 +161,19 @@ module.exports = async (req, res) => {
     await init();
     const p = db();
     const url = new URL(req.url, `https://${req.headers.host || 'localhost'}`);
-console.log('RESOLVA ROUTE DEBUG:', {
-  method: req.method,
-  originalUrl: req.url,
-  pathname: url.pathname,
-  route: route
-});
-   if (req.method === 'GET' && route === '/health') {
+
+    const route = url.pathname
+      .replace(/^\/api(?=\/|$)/, '')
+      .replace(/\/$/, '') || '/';
+
+    console.log('RESOLVA ROUTE DEBUG:', {
+      method: req.method,
+      originalUrl: req.url,
+      pathname: url.pathname,
+      route: route
+    });
+
+    if (req.method === 'GET' && route === '/health') {
       await p.query('SELECT 1');
       return send(res,200,{ok:true,database:'PostgreSQL',provider:'Vercel Postgres / Neon'});
     }
